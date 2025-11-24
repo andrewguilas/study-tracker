@@ -55,12 +55,9 @@ def build_auth(api_token):
     return (api_token, "api_token")
 
 
-def fetch_time_entries_page(api_token, start_iso, end_iso, page=1, page_size=50):
+def fetch_time_entries_page(api_token, start_iso, end_iso, page=1, page_size=200):
     """
-    Fetch one page of time entries from Toggl v9 "me" endpoint.
-
-    NOTE: This is only for testing connectivity right now.
-    We will later replace/augment this with the Reports API to get full history.
+    Fetch ONE page of time entries from Toggl v9 "me" endpoint.
     """
     url = "https://api.track.toggl.com/api/v9/me/time_entries"
 
@@ -81,6 +78,41 @@ def fetch_time_entries_page(api_token, start_iso, end_iso, page=1, page_size=50)
     return response.json()
 
 
+def fetch_time_entries_range(api_token, start_iso, end_iso, page_size=200):
+    """
+    Fetch ALL time entries for a given [start_iso, end_iso] range,
+    handling pagination until no more pages remain.
+    """
+    all_entries = []
+    page = 1
+
+    while True:
+        entries = fetch_time_entries_page(
+            api_token=api_token,
+            start_iso=start_iso,
+            end_iso=end_iso,
+            page=page,
+            page_size=page_size,
+        )
+
+        batch_count = len(entries)
+        print(f"Fetched page {page} with {batch_count} entries.")
+
+        if not entries:
+            break
+
+        all_entries.extend(entries)
+
+        if batch_count < page_size:
+            # Last page
+            break
+
+        page += 1
+
+    print(f"Total entries fetched for range: {len(all_entries)}")
+    return all_entries
+
+
 # ============================
 # Main
 # ============================
@@ -89,9 +121,9 @@ def main():
     config = load_config()
 
     print("Configuration loaded successfully.")
-    print("Testing Toggl API connection using /api/v9/me/time_entries ...")
+    print("Testing Toggl API connection using paginated range fetch...")
 
-    # Use a recent 7-day window to avoid historical limits on the "me" endpoint.
+    # Use a recent 7-day window to avoid any historical limits on the test.
     now_utc = datetime.now(timezone.utc)
     seven_days_ago = now_utc - timedelta(days=7)
 
@@ -101,20 +133,19 @@ def main():
     print(f"- Test start_date (UTC): {start_iso}")
     print(f"- Test end_date (UTC):   {end_iso}")
 
-    entries = fetch_time_entries_page(
+    entries = fetch_time_entries_range(
         api_token=config["api_token"],
         start_iso=start_iso,
         end_iso=end_iso,
-        page=1,
-        page_size=50,
+        page_size=200,
     )
 
-    print(f"Fetched {len(entries)} entries from the test range.")
+    print(f"Paginated fetch returned {len(entries)} entries in total.")
     if entries:
         sample = entries[0]
         print("Sample entry keys:", list(sample.keys()))
 
-    print("Basic API client works. Next step: pagination and full-range fetching via the reports API.")
+    print("Pagination logic works. Next steps: chunked fetching from Aug 2023 to today and DataFrame creation.")
 
 
 if __name__ == "__main__":
