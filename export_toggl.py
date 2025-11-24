@@ -1,7 +1,8 @@
 import json
 import os
 from pathlib import Path
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 import requests
@@ -47,7 +48,7 @@ def load_config():
 
 
 # ============================
-# Basic Toggl API Client
+# Toggl Auth
 # ============================
 
 def build_auth(api_token):
@@ -55,62 +56,142 @@ def build_auth(api_token):
     return (api_token, "api_token")
 
 
-def fetch_time_entries_page(api_token, start_iso, end_iso, page=1, page_size=200):
+# ============================
+# Reports API v3 client
+# ============================
+
+def fetch_time_entries_reports_range(
+    api_token,
+    workspace_id,
+    start_utc: datetime,
+    end_utc: datetime,
+    page_size: int = 200,
+):
     """
-    Fetch ONE page of time entries from Toggl v9 "me" endpoint.
+    Fetch ALL time entries for a given [start_utc, end_utc] range from the
+    Toggl Reports API v3, handling pagination via X-Next-ID / X-Next-Row-Number
+    headers (sent back as first_id / first_row_number).
+
+    Response body is a LIST of time entry objects.
     """
-    url = "https://api.track.toggl.com/api/v9/me/time_entries"
+    if start_utc.tzinfo is None or end_utc.tzinfo is None:
+        raise ValueError("start_utc and end_utc must be timezone-aware UTC datetimes.")
 
-    params = {
-        "start_date": start_iso,
-        "end_date": end_iso,
-        "page": page,
-        "page_size": page_size,
-    }
+    url = f"https://api.track.toggl.com/reports/api/v3/workspace/{workspace_id}/search/time_entries"
 
-    response = requests.get(url, auth=build_auth(api_token), params=params)
-
-    if response.status_code != 200:
-        raise RuntimeError(
-            f"Toggl API error {response.status_code}: {response.text}"
-        )
-
-    return response.json()
-
-
-def fetch_time_entries_range(api_token, start_iso, end_iso, page_size=200):
-    """
-    Fetch ALL time entries for a given [start_iso, end_iso] range,
-    handling pagination until no more pages remain.
-    """
     all_entries = []
-    page = 1
+    page_index = 0
+
+    # date-only strings
+    start_date_str = start_utc.date().isoformat()
+    end_date_str = end_utc.date().isoformat()
+
+    first_id = None
+    first_row_number = None
 
     while True:
-        entries = fetch_time_entries_page(
-            api_token=api_token,
-            start_iso=start_iso,
-            end_iso=end_iso,
-            page=page,
-            page_size=page_size,
-        )
+        page_index += 1
 
+        payload = {
+            "start_date": start_date_str,
+            "end_date": end_date_str,
+            "page_size": page_size,
+            "enrich_response": True,  # get as much detail as possible
+        }
+
+        if first_id is not None and first_row_number is not None:
+            payload["first_id"] = first_id
+            payload["first_row_number"] = first_row_number
+
+        response = requests.post(url, auth=build_auth(api_token), json=payload)
+
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Reports API error {response.status_code}: {response.text}"
+            )
+
+        # Response is a plain list of time entries
+        data = response.json()
+        if not isinstance(data, list):
+            raise RuntimeError(
+                f"Unexpected response type from Reports API: {type(data)}"
+            )
+
+        entries = data
         batch_count = len(entries)
-        print(f"Fetched page {page} with {batch_count} entries.")
+        print(f"  Page {page_index}: fetched {batch_count} entries.")
 
         if not entries:
             break
 
         all_entries.extend(entries)
 
-        if batch_count < page_size:
-            # Last page
+        # Pagination via headers
+        headers = response.headers
+        next_id = headers.get("X-Next-ID") or headers.get("X-Next-Id")
+        next_row_number = headers.get("X-Next-Row-Number")
+
+        if not next_id or not next_row_number:
+            # No more pages
             break
 
-        page += 1
+        try:
+            first_id = int(next_id)
+            first_row_number = int(next_row_number)
+        except ValueError:
+            # If headers aren't parseable, stop to avoid looping forever
+            break
 
-    print(f"Total entries fetched for range: {len(all_entries)}")
+    print(f"  Total entries for this range: {len(all_entries)}")
     return all_entries
+
+
+# ============================
+# Date utilities
+# ============================
+
+def generate_month_ranges_local(start_local: datetime, end_local: datetime):
+    """
+    Generate [start, end) month ranges in the given local timezone.
+
+    Both start_local and end_local must be timezone-aware datetimes.
+    """
+    if start_local.tzinfo is None or end_local.tzinfo is None:
+        raise ValueError("start_local and end_local must be timezone-aware datetimes.")
+
+    ranges = []
+    current_start = start_local.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    while current_start < end_local:
+        year = current_start.year
+        month = current_start.month
+
+        if month == 12:
+            next_month = current_start.replace(
+                year=year + 1,
+                month=1,
+                day=1,
+                hour=0,
+                minute=0,
+                second=0,
+                microsecond=0,
+            )
+        else:
+            next_month = current_start.replace(
+                year=year,
+                month=month + 1,
+                day=1,
+                hour=0,
+                minute=0,
+                second=0,
+                microsecond=0,
+            )
+
+        current_end = min(next_month, end_local)
+        ranges.append((current_start, current_end))
+        current_start = next_month
+
+    return ranges
 
 
 # ============================
@@ -120,32 +201,63 @@ def fetch_time_entries_range(api_token, start_iso, end_iso, page_size=200):
 def main():
     config = load_config()
 
-    print("Configuration loaded successfully.")
-    print("Testing Toggl API connection using paginated range fetch...")
+    tz = ZoneInfo(config["timezone"])
 
-    # Use a recent 7-day window to avoid any historical limits on the test.
-    now_utc = datetime.now(timezone.utc)
-    seven_days_ago = now_utc - timedelta(days=7)
-
-    start_iso = seven_days_ago.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
-    end_iso = now_utc.replace(microsecond=0).isoformat()
-
-    print(f"- Test start_date (UTC): {start_iso}")
-    print(f"- Test end_date (UTC):   {end_iso}")
-
-    entries = fetch_time_entries_range(
-        api_token=config["api_token"],
-        start_iso=start_iso,
-        end_iso=end_iso,
-        page_size=200,
+    # Parse start_date as a local date at midnight
+    start_local = datetime.strptime(config["start_date"], "%Y-%m-%d").replace(
+        tzinfo=tz,
+        hour=0,
+        minute=0,
+        second=0,
+        microsecond=0,
     )
+    now_local = datetime.now(tz)
 
-    print(f"Paginated fetch returned {len(entries)} entries in total.")
-    if entries:
-        sample = entries[0]
-        print("Sample entry keys:", list(sample.keys()))
+    print("Configuration loaded successfully.")
+    print(f"- Workspace ID: {config['workspace_id']}")
+    print(f"- Start date (local): {start_local}")
+    print(f"- Now (local):        {now_local}")
+    print(f"- Timezone:           {config['timezone']}")
+    print("\nBuilding monthly ranges from start_date to now...")
 
-    print("Pagination logic works. Next steps: chunked fetching from Aug 2023 to today and DataFrame creation.")
+    month_ranges_local = generate_month_ranges_local(start_local, now_local)
+    print(f"Number of month ranges: {len(month_ranges_local)}")
+
+    all_entries = []
+
+    for idx, (range_start_local, range_end_local) in enumerate(month_ranges_local, start=1):
+        # convert local range boundaries to UTC for the API
+        start_utc = range_start_local.astimezone(timezone.utc).replace(microsecond=0)
+        end_utc = range_end_local.astimezone(timezone.utc).replace(microsecond=0)
+
+        print(
+            f"\nRange {idx}/{len(month_ranges_local)}:"
+            f" {start_utc.date().isoformat()} to {end_utc.date().isoformat()} (local month: {range_start_local.date()}–{range_end_local.date()})"
+        )
+
+        entries = fetch_time_entries_reports_range(
+            api_token=config["api_token"],
+            workspace_id=config["workspace_id"],
+            start_utc=start_utc,
+            end_utc=end_utc,
+            page_size=200,
+        )
+        all_entries.extend(entries)
+
+    print("\n==============================")
+    print(f"Total entries fetched overall: {len(all_entries)}")
+
+    if all_entries:
+        starts = [e.get("start") for e in all_entries if e.get("start")]
+        try:
+            earliest = min(starts)
+            latest = max(starts)
+            print(f"Earliest entry start: {earliest}")
+            print(f"Latest entry start:   {latest}")
+        except ValueError:
+            print("Could not determine earliest/latest start (no valid 'start' fields).")
+
+    print("Full-range fetch via Reports API complete. Next: DataFrame + CSV export.")
 
 
 if __name__ == "__main__":
